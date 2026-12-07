@@ -1,0 +1,246 @@
+name: Build Apollo-Reborn (privat)
+
+# Ablage im eigenen Fork von Apollo-Reborn/Apollo-Reborn unter
+# .github/workflows/build-apollo-private.yml
+# Basis: Upstream-Workflow build-ipa.yml ("Build IPA"), angepasst für private Builds.
+# Ergebnis: eine Apollo-IPA mit Apollo-Reborn-Tweak (+ optional Liquid Glass) als Draft-Release.
+#
+# Privatsphäre (öffentliches Repo):
+# - Die IPA landet NUR als Draft-Release. Drafts sieht nur, wer Schreibrechte hat.
+#   Den Draft nie veröffentlichen ("Publish release"), sonst ist die IPA öffentlich.
+# - Keine Actions-Artifacts (in öffentlichen Repos für jeden eingeloggten User ladbar).
+# - Der IPA-Link wird im Log maskiert, der Download läuft still (kein Redirect-Link im Log).
+# - Upstream "Build IPA" (build-ipa.yml) lädt die IPA als Artifact hoch -> nicht verwenden.
+#
+# WICHTIG: Die Basis-IPA muss ENTSCHLÜSSELT sein (App-Store-IPAs sind FairPlay-verschlüsselt).
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "Direkter Link zur entschlüsselten Apollo-IPA (1.15.11) oder vorbereiteten Apollo-Base-IPA"
+        required: true
+        type: string
+      no_extensions:
+        description: "App-Extensions entfernen (nur nötig bei Free-Apple-ID)"
+        type: boolean
+        default: false
+      liquid_glass:
+        description: "Liquid Glass: komplettes iOS-26-UI + Icon-Pack"
+        type: boolean
+        default: true
+      liquid_glass_icons:
+        description: "Liquid Glass: nur Icon-Pack (klassisches UI). Nicht zusammen mit oben"
+        type: boolean
+        default: false
+      url_schemes:
+        description: "Zusätzliche URL-Schemes (kommagetrennt)"
+        required: false
+        type: string
+        default: "dystopia,redreader"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: IPA + Draft-Release
+    runs-on: macos-15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Mask IPA link in logs
+        run: |
+          # Wert direkt aus dem Event lesen, damit er nirgends im Klartext im Log steht
+          url="$(jq -r '.inputs.ipa_url // empty' "$GITHUB_EVENT_PATH")"
+          if [ -n "$url" ]; then echo "::add-mask::$url"; fi
+
+      - name: Validate inputs
+        env:
+          LG: ${{ inputs.liquid_glass }}
+          LGI: ${{ inputs.liquid_glass_icons }}
+        run: |
+          if [ "$LG" == "true" ] && [ "$LGI" == "true" ]; then
+            echo "::error::'liquid_glass' und 'liquid_glass_icons' schließen sich gegenseitig aus."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: brew install ldid dpkg make
+
+      - name: Add GNU make to PATH
+        run: echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+
+      - name: Setup Theos
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: theos/theos
+          ref: 9bc73406cf80b711ef4d02c15ff1dedc4478a275 # master @ 2026-04-09 (wie Upstream)
+          path: theos
+          submodules: recursive
+
+      # Diese Xcode-Version liefert das im Makefile gepinnte iOS-26.0-SDK.
+      - name: Select Xcode 26.0.1
+        run: sudo xcode-select -s /Applications/Xcode_26.0.1.app
+
+      - name: Build rootful tweak package
+        run: make package FINALPACKAGE=1
+        env:
+          THEOS: ${{ github.workspace }}/theos
+
+      - name: Locate built .deb
+        id: locate_deb
+        run: |
+          DEB_PATH=$(ls -1t packages/*.deb | head -1)
+          if [ -z "$DEB_PATH" ]; then
+            echo "::error::make package hat kein .deb erzeugt"
+            exit 1
+          fi
+          echo "deb_path=$DEB_PATH" >> "$GITHUB_OUTPUT"
+          echo "Tweak: $DEB_PATH"
+
+      - name: Install cyan injector
+        run: |
+          python3 -m venv "$RUNNER_TEMP/cyan-venv"
+          "$RUNNER_TEMP/cyan-venv/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/cyan-venv/bin/python" -m pip install \
+            "https://github.com/asdfzxcvbn/pyzule-rw/archive/refs/tags/v1.4.4.zip"
+          echo "$RUNNER_TEMP/cyan-venv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/cyan-venv/bin/cyan" --help >/dev/null
+
+      - name: Install xcodegen
+        # Nur der Build mit Extensions injiziert die Reborn-Widgets.
+        if: ${{ !inputs.no_extensions }}
+        run: brew install xcodegen
+
+      - name: Download and validate IPA
+        env:
+          IPA_URL: ${{ inputs.ipa_url }}
+        run: |
+          # still laden: curl würde sonst den (Redirect-)Download-Link ins öffentliche Log schreiben
+          if ! curl -fsSL --retry 3 --retry-connrefused -o Apollo.ipa "$IPA_URL" 2>/dev/null; then
+            echo "::error::Download der IPA fehlgeschlagen (Link abgelaufen oder kein Direktlink?)"
+            exit 1
+          fi
+          echo "IPA geladen: $(du -h Apollo.ipa | cut -f1)"
+          if ! unzip -t Apollo.ipa >/dev/null 2>&1; then
+            echo "::error::Keine gültige IPA (kein ZIP). Erkannter Typ: $(file --mime-type -b Apollo.ipa)"
+            exit 1
+          fi
+
+      - name: Inject tweak
+        env:
+          DEB: ${{ steps.locate_deb.outputs.deb_path }}
+          NOEXT: ${{ inputs.no_extensions }}
+        run: |
+          if [ "$NOEXT" == "true" ]; then
+            echo "Injiziere Tweak ohne Extensions (cyan)..."
+            cyan -i Apollo.ipa -f "$DEB" -o injected.ipa -e
+            python3 scripts/register-backup-document.py injected.ipa
+          else
+            echo "Injiziere Tweak mit build-ipa.sh..."
+            bash ./build-ipa.sh --ipa Apollo.ipa --deb "$DEB" -o injected.ipa
+            echo "Injiziere Reborn-Widgets..."
+            bash ./scripts/inject-widgets.sh --ipa injected.ipa --build -o injected-ww.ipa
+            mv -f injected-ww.ipa injected.ipa
+          fi
+          test -f injected.ipa
+          mv -f injected.ipa Apollo.ipa
+          echo "Injizierte IPA: $(du -h Apollo.ipa | cut -f1)"
+
+      - name: Apply patches
+        env:
+          NOEXT: ${{ inputs.no_extensions }}
+          LG: ${{ inputs.liquid_glass }}
+          LGI: ${{ inputs.liquid_glass_icons }}
+          SCHEMES: ${{ inputs.url_schemes }}
+        run: |
+          ARGS=(Apollo.ipa -o patched.ipa)
+          [ "$LG" == "true" ] && ARGS+=(--liquid-glass)
+          [ "$LGI" == "true" ] && ARGS+=(--liquid-glass-icons)
+          [ -n "$SCHEMES" ] && ARGS+=(--url-schemes "$SCHEMES")
+          # Manuelle + Legacy-Safari-Extension, sobald Extensions erhalten bleiben (wie Upstream)
+          [ "$NOEXT" != "true" ] && ARGS+=(--fix-safari-extension)
+          if [ ${#ARGS[@]} -gt 3 ]; then
+            echo "patch.sh ${ARGS[*]}"
+            bash ./patch.sh "${ARGS[@]}"
+          else
+            mv -f Apollo.ipa patched.ipa
+          fi
+          test -f patched.ipa
+
+      - name: Validate output IPA
+        env:
+          NOEXT: ${{ inputs.no_extensions }}
+        run: |
+          IPA=patched.ipa
+          list="$(unzip -Z1 "$IPA")"
+          if [ "$NOEXT" == "true" ]; then
+            if grep -Eq '^Payload/[^/]+\.app/PlugIns/[^/]+\.appex/' <<<"$list"; then
+              echo "::error::No-Extensions-IPA enthält noch Extensions"; exit 1
+            fi
+          else
+            for ext in Apollofari ApollofariLegacy ApolloRebornWidgets; do
+              grep -Eq "^Payload/[^/]+\.app/PlugIns/${ext}\.appex/" <<<"$list" \
+                || { echo "::error::${ext}.appex fehlt"; exit 1; }
+            done
+            if grep -Eq '^Payload/[^/]+\.app/PlugIns/AthenaWidgetExtension\.appex/' <<<"$list"; then
+              echo "::error::Stock-AthenaWidgetExtension.appex ist noch enthalten"; exit 1
+            fi
+          fi
+
+      - name: Set release names
+        id: names
+        env:
+          NOEXT: ${{ inputs.no_extensions }}
+          LG: ${{ inputs.liquid_glass }}
+          LGI: ${{ inputs.liquid_glass_icons }}
+        run: |
+          apollo_version="$(python3 - <<'PY'
+          import plistlib, zipfile
+          with zipfile.ZipFile('patched.ipa') as z:
+              info = next(n for n in z.namelist() if n.startswith('Payload/') and n.count('/') == 2 and n.endswith('.app/Info.plist'))
+              print(plistlib.loads(z.read(info))['CFBundleShortVersionString'])
+          PY
+          )"
+          tweak_version="$(awk '/^Version:/ {print $2}' control)"
+          suffix=""
+          [ "$NOEXT" == "true" ] && suffix="${suffix}-NoExt"
+          [ "$LG" == "true" ] && suffix="${suffix}-Glass"
+          [ "$LGI" == "true" ] && suffix="${suffix}-GlassIcons"
+          file="Apollo-Reborn_${tweak_version}${suffix}_Apollo${apollo_version}.ipa"
+          mv patched.ipa "$file"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+          echo "tag=apollo-reborn-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          echo "title=Apollo-Reborn ${tweak_version}${suffix} – Apollo ${apollo_version} (#${{ github.run_number }})" >> "$GITHUB_OUTPUT"
+          echo "Ausgabe: $file ($(du -h "$file" | cut -f1))"
+
+      - name: Upload as private draft release
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          tag_name: ${{ steps.names.outputs.tag }}
+          name: ${{ steps.names.outputs.title }}
+          body: "Privater Draft. Nicht veröffentlichen, sonst ist die IPA öffentlich."
+          files: ${{ steps.names.outputs.file }}
+          draft: true
+
+      - name: Verify release is still a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.names.outputs.tag }}
+        run: |
+          # Drafts haben noch kein echtes Tag, daher über die Liste suchen
+          state="$(gh api "repos/${{ github.repository }}/releases?per_page=50" \
+            --jq ".[] | select(.tag_name==\"$TAG\") | .draft" | head -n1)"
+          if [ "$state" != "true" ]; then
+            echo "::error::Release $TAG ist NICHT als Draft angelegt (draft=$state). Sofort löschen!"
+            exit 1
+          fi
+          echo "OK: $TAG ist ein privater Draft."
